@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-# 豆包直播 py v1.1 (2026-11-15 看日志升版): playerContent 改调 /api/v1/public/signals/{playId}/play 取真流地址
-# (原正则抓SPA页面永远落空→下发播放页URL播不出；端点逆向自前端 MatchLive 组件 y(t+'/play'))
+# 西西直播(原豆包) py v2.2 (2026-12-02 看日志升版): 数据源改为 /schedule 页 __NUXT_DATA__ 当天全量(含未进精选接口的场次)
+# NUXT是扁平payload数组: 字段值=整数索引引用, 递归解引用(int->arr[int], 仅容器继续). 信号: 比赛页payload相邻[名,m3u8]对
+# 兜底: 页面抓取失败回退 /api/v1/schedules/public/local 精选. name: 未开始 主队 VS 客队 / 已开始 主队 0:0 客队
 import re, json, time, requests
-from urllib.parse import quote
 from base.spider import Spider as BaseSpider
 
-HOST = 'https://www.doubaozhibo.com'
+HOST = 'https://www.xixizb.com'
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
 
 class Spider(BaseSpider):
+    LIVE_ST = {'live', 'lv', 'l', '1st', '2nd', 'ht', 'in', 'ing', 'playing'}
+    FIN_ST = {'ft', 'fin', 'finished', 'end', 'post', 'aet', 'pen', 'cancel', 'canc', 'postponed', 'abandoned', 'walkover', 'delayed', 'nt', 'susp'}
+
     def getName(self):
-        return "豆包直播"
+        return "西西直播"
 
     def init(self, extend=""):
         self.host = HOST
         self.ua = UA
         self._cache = {}
-        self._CACHE_TTL = 600
+        self._CACHE_TTL = 300
 
     def _get_cache(self, key):
         e = self._cache.get(key)
@@ -27,52 +30,65 @@ class Spider(BaseSpider):
     def _set_cache(self, key, val):
         self._cache[key] = {'v': val, 't': time.time()}
 
-    def _headers(self, referer=None):
+    def _headers(self):
         return {
             'User-Agent': self.ua,
-            'Referer': referer or self.host + '/',
+            'Referer': self.host + '/',
             'Accept': 'application/json, text/plain, */*',
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
         }
 
-    def _html_headers(self):
-        return {
-            'User-Agent': self.ua,
-            'Referer': self.host + '/',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
-        }
-
-    def _get(self, url, referer=None, timeout=10):
+    def _get(self, url, timeout=12, referer=None):
         try:
-            r = requests.get(url, headers=self._headers(referer), timeout=timeout)
-            return r.text
+            h = self._headers()
+            if referer:
+                h['Referer'] = referer
+            r = requests.get(url, headers=h, timeout=timeout)
+            return r.text if r.status_code == 200 else ''
         except:
             return ''
 
-    def _get_json(self, url, referer=None, timeout=10):
+    def _get_json(self, url, timeout=12):
         try:
-            t = self._get(url, referer, timeout)
+            t = self._get(url, timeout)
             return json.loads(t or '{}')
         except:
             return {}
 
-    def _clean(self, s):
-        return re.sub(r'<[^>]+>', '', str(s or '')).replace('&nbsp;', ' ').replace('&amp;', '&').replace('"', '"').replace('&#39;', "'").strip()
+    def _nuxt_pool(self, html):
+        if not html:
+            return None
+        m = re.search(r'id="__NUXT_DATA__"[^>]*>([\s\S]*?)</script>', html)
+        if not m:
+            return None
+        try:
+            arr = json.loads(m.group(1).replace('\\/', '/'))
+            return arr if isinstance(arr, list) else None
+        except:
+            return None
 
-    def _abs_url(self, url, base=None):
-        url = str(url or '').strip()
-        base = base or self.host
-        if not url: return ''
-        if re.match(r'^https?://', url, re.I): return url
-        if url.startswith('//'): return 'https:' + url
-        if url.startswith('/'): return base.rstrip('/') + url
-        return base.rstrip('/') + '/' + url
+    def _nuxt_resolve(self, pool, v, depth=0):
+        if depth > 15 or pool is None:
+            return v
+        if isinstance(v, dict):
+            return {k: self._nuxt_resolve(pool, x, depth + 1) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self._nuxt_resolve(pool, x, depth + 1) for x in v]
+        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < len(pool):
+            r = pool[v]
+            if isinstance(r, (dict, list)):
+                return self._nuxt_resolve(pool, r, depth + 1)
+            return r
+        return v
+
+    def _clean(self, s):
+        return re.sub(r'<[^>]+>', '', str(s or '')).replace('&nbsp;', ' ').replace('&amp;', '&').strip()
 
     def _fmt_time(self, iso_str):
-        if not iso_str: return ''
+        if not iso_str:
+            return ''
         try:
-            t_str = re.sub(r'(\.\d+)?Z$', '', iso_str)
+            t_str = re.sub(r'(\.\d+)?Z$', '', str(iso_str))
             from datetime import datetime, timezone, timedelta
             dt = datetime.strptime(t_str, '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc)
             local = dt.astimezone(timezone(timedelta(hours=8)))
@@ -80,142 +96,193 @@ class Spider(BaseSpider):
         except:
             return ''
 
-    def _parse_api_schedule(self, json_data, tid):
-        list_items = []
-        days = json_data.get('data', {}).get('days', []) if json_data else []
-        for day in days:
-            for item in (day.get('live') or []):
-                signals = item.get('signals') or []
-                if not signals: continue
-                league = self._clean(item.get('league', ''))
-                teamA = self._clean(item.get('teamA', ''))
-                teamB = self._clean(item.get('teamB', ''))
-                status = item.get('status')
-                match_time = self._fmt_time(item.get('matchTime', ''))
-                scoreA = item.get('teamAscore')
-                scoreB = item.get('teamBscore')
-                score_str = f'{scoreA}-{scoreB}' if scoreA is not None and scoreB is not None else '0:0'
-                data_type = str(item.get('dataType', ''))
-                if tid and tid != 'all':
-                    if tid == 'important' and not item.get('isImportant'): continue
-                    if tid == 'football' and data_type != 'football': continue
-                    if tid == 'basketball' and data_type != 'basketball': continue
-                    if tid == 'worldcup' and '世界杯' not in league: continue
-                status_tag = '\U0001f534' if status == 1 else ''
-                name = f'{teamA} {score_str} {teamB}'
-                remarks_parts = []
-                if status_tag: remarks_parts.append(status_tag)
-                if match_time: remarks_parts.append(match_time)
-                if league: remarks_parts.append(league)
-                remarks = ' '.join(remarks_parts) or '直播'
-                vod_id = f'live_{item["id"]}'
-                pic = item.get('teamAImage') or item.get('teamBImage') or ''
-                sig_data = []
-                for s in signals:
-                    sig_data.append({
-                        'name': self._clean(s.get('name') or s.get('label') or ''),
-                        'url': self._abs_url(f'/play/{s["playId"]}', self.host)
-                    })
-                self._set_cache(vod_id, {'name': name, 'signals': sig_data})
-                list_items.append({
-                    'vod_id': vod_id,
-                    'vod_name': name,
-                    'vod_pic': pic or f'{self.host}/logo.png',
-                    'vod_remarks': remarks
-                })
-            for item in (day.get('playback') or []):
-                league = self._clean(item.get('league', ''))
-                teamA = self._clean(item.get('teamA', ''))
-                teamB = self._clean(item.get('teamB', ''))
-                scoreA = item.get('teamAscore')
-                scoreB = item.get('teamBscore')
-                score_str = f'({scoreA}-{scoreB})' if scoreA is not None and scoreB is not None else ''
-                match_time = self._fmt_time(item.get('matchTime', ''))
-                data_type = str(item.get('dataType', ''))
-                if tid and tid != 'all' and tid != 'playback':
-                    if tid == 'important' and not item.get('isImportant'): continue
-                    if tid == 'football' and data_type != 'football': continue
-                    if tid == 'basketball' and data_type != 'basketball': continue
-                    if tid == 'worldcup' and '世界杯' not in league: continue
-                name = f'{teamA} {score_str} {teamB}'.strip()
-                remarks_parts = []
-                if match_time: remarks_parts.append(match_time)
-                if league: remarks_parts.append(league)
-                remarks_parts.append('\u25b6\u200b\u25b7\u200b')
-                remarks = ' '.join(remarks_parts)
-                pb_id = f'pb_{item.get("playbackId") or item.get("id")}'
-                pic = item.get('teamAImage') or item.get('teamBImage') or ''
-                self._set_cache(pb_id, {'name': name, 'signals': []})
-                list_items.append({
-                    'vod_id': pb_id,
-                    'vod_name': name,
-                    'vod_pic': pic or f'{self.host}/logo.png',
-                    'vod_remarks': remarks
-                })
-        return list_items
+    def _norm_pool_match(self, pool, x):
+        d = self._nuxt_resolve(pool, x)
+        ht, at = d.get('home') or {}, d.get('away') or {}
+        ht = ht if isinstance(ht, dict) else {}
+        at = at if isinstance(at, dict) else {}
+        sc = d.get('score')
+        hs = as_ = None
+        if isinstance(sc, dict):
+            hs, as_ = sc.get('homeScore'), sc.get('awayScore')
+        if hs is None:
+            hs = d.get('homeScore')
+        if as_ is None:
+            as_ = d.get('awayScore')
+        mid = d.get('id')
+        if not mid:
+            return None
+        return {
+            'id': mid,
+            'league': self._clean(d.get('league') or ''),
+            'home': self._clean(ht.get('name') or ''),
+            'away': self._clean(at.get('name') or ''),
+            'homeLogo': ht.get('logoPath') or ht.get('logo') or '',
+            'awayLogo': at.get('logoPath') or at.get('logo') or '',
+            'matchTime': d.get('startsAt') or d.get('matchTime') or '',
+            'status': str(d.get('status') or '').lower(),
+            'hs': hs,
+            'as': as_,
+            'isImportant': bool(d.get('isImportant')),
+        }
 
-    def _parse_play_page(self, html):
-        if not html: return ''
-        m = re.search(r'id="__NUXT_DATA__"[^>]*>([\s\S]*?)</script>', html)
-        if m:
-            try:
-                arr = json.loads(m.group(1))
-                for item in arr:
-                    if isinstance(item, str) and re.search(r'\.(m3u8|flv|mp4)(\?|$)', item, re.I):
-                        return item if item.startswith('http') else self._abs_url(item, self.host)
-            except: pass
-        m = re.search(r'"proxyUrl"\s*:\s*"((?:\\.|[^"\\])*)"', html)
-        if m:
-            try:
-                url = self._abs_url(json.loads('"' + m.group(1) + '"'), self.host)
-                if re.search(r'\.(m3u8|flv|mp4)(\?|$)', url, re.I): return url
-            except: pass
-        m = re.search(r'(?:https?:)?//[^"\']+\.m3u8[^"\'\s]*', html, re.I)
-        if m: return self._abs_url(m.group(0), self.host)
-        m = re.search(r'/hls/[A-Za-z0-9._-]+\.m3u8', html, re.I)
-        if m: return self._abs_url(m.group(0), self.host)
-        return ''
+    def _fetch_nuxt(self):
+        pool = self._nuxt_pool(self._get(HOST + '/schedule', referer=HOST + '/'))
+        if not pool:
+            return []
+        items = []
+        for x in pool:
+            if isinstance(x, dict) and 'home' in x and 'away' in x and 'id' in x:
+                it = self._norm_pool_match(pool, x)
+                if it:
+                    items.append(it)
+        return items
 
-    def _resolve_m3u8(self, play_url):
-        if not play_url: return ''
-        if re.search(r'\.(m3u8|flv|mp4)(\?|$)', play_url, re.I): return play_url
-        cached = self._get_cache('m3u8_' + play_url)
-        if cached: return cached
-        pm = re.search(r'/play/([0-9A-Za-z-]+)', play_url)
-        if pm:
-            j = self._get_json(HOST + '/api/v1/public/signals/' + pm.group(1) + '/play', play_url)
-            d = (j or {}).get('data') or {}
-            if d.get('playable') and d.get('url'):
-                su = self._abs_url(d['url'], self.host)
-                self._set_cache('m3u8_' + play_url, su)
-                return su
-            return ''
-        html = self._get(play_url, self.host + '/')
-        m3u8 = self._parse_play_page(html)
-        if m3u8 and m3u8 != play_url:
-            self._set_cache('m3u8_' + play_url, m3u8)
-            return m3u8
-        return play_url
+    def _fetch_local(self):
+        d = self._get_json(HOST + '/api/v1/schedules/public/local')
+        data = (d or {}).get('data') or []
+        if not isinstance(data, list):
+            data = []
+        items = []
+        for x in data:
+            mid = x.get('matchId')
+            if not mid:
+                continue
+            items.append({
+                'id': mid,
+                'league': self._clean(x.get('league') or ''),
+                'home': self._clean(x.get('teamA') or ''),
+                'away': self._clean(x.get('teamB') or ''),
+                'homeLogo': x.get('teamAImage') or '',
+                'awayLogo': x.get('teamBImage') or '',
+                'matchTime': x.get('matchTime') or '',
+                'status': str(x.get('status') or '').lower(),
+                'hs': '',
+                'as': '',
+                'isImportant': bool(x.get('isImportant')),
+            })
+        return items
+
+    def _get_all_items(self):
+        cached = self._get_cache('all_items')
+        if cached is not None:
+            return cached
+        items = self._fetch_nuxt()
+        if not items:
+            items = self._fetch_local()
+        self._set_cache('all_items', items)
+        return items
+
+    def _is_started(self, m):
+        st = m.get('status', '')
+        if st in self.LIVE_ST or st in self.FIN_ST:
+            return True
+        return bool(m.get('hs') not in (None, '') or m.get('as') not in (None, ''))
+
+    def _is_live(self, m):
+        return m.get('status', '') in self.LIVE_ST
+
+    def _match_name(self, m):
+        h, a = m.get('home', ''), m.get('away', '')
+        if self._is_started(m):
+            hs = m.get('hs')
+            as_ = m.get('as')
+            hs = 0 if hs in (None, '') else hs
+            as_ = 0 if as_ in (None, '') else as_
+            return f'{h} {hs}:{as_} {a}'
+        return f'{h} VS {a}'
+
+    def _remarks(self, m):
+        parts = []
+        if self._is_live(m):
+            parts.append('\U0001f534')
+        elif self._is_started(m):
+            parts.append('\u2713')
+        if m.get('isImportant'):
+            parts.append('\u2b50')
+        t = self._fmt_time(m.get('matchTime'))
+        if t:
+            parts.append(t)
+        if m.get('league'):
+            parts.append(m['league'])
+        return ' '.join(parts) or '直播'
+
+    def _build_item(self, m):
+        return {
+            'vod_id': f'live_{m["id"]}',
+            'vod_name': self._match_name(m),
+            'vod_pic': m.get('homeLogo') or m.get('awayLogo') or f'{HOST}/logo.png',
+            'vod_remarks': self._remarks(m),
+        }
+
+    def _filter_tid(self, m, tid):
+        if not tid or tid == 'all':
+            return True
+        if tid == 'live':
+            return self._is_live(m)
+        if tid == 'upcoming':
+            return not self._is_started(m)
+        if tid == 'important':
+            return bool(m.get('isImportant'))
+        return True
 
     def _get_classes(self):
         return [
-            {'type_id': 'all', 'type_name': '⚽全部'},
-            {'type_id': 'important', 'type_name': '⭐重要'},
-            {'type_id': 'football', 'type_name': '⚽足球'},
-            {'type_id': 'basketball', 'type_name': '🏀篮球'},
-            {'type_id': 'worldcup', 'type_name': '🌍世界杯'},
-            {'type_id': 'playback', 'type_name': '\u25b6\u200b\u25b7\u200b'},
+            {'type_id': 'all', 'type_name': '全部'},
+            {'type_id': 'live', 'type_name': '\U0001f534直播中'},
+            {'type_id': 'upcoming', 'type_name': '待开赛'},
+            {'type_id': 'important', 'type_name': '\u2b50重要'},
         ]
+
+    def _parse_nuxt_signals(self, html):
+        pool = self._nuxt_pool(html)
+        if not pool:
+            return []
+        sigs = []
+        for i, item in enumerate(pool):
+            if isinstance(item, str) and re.search(r'\.(m3u8|flv|mp4)(\?|$)', item, re.I):
+                name = pool[i - 1] if i > 0 and isinstance(pool[i - 1], str) and 0 < len(pool[i - 1]) < 24 else ('线路' + str(len(sigs) + 1))
+                sigs.append((self._clean(name), item))
+        return sigs
+
+    def _match_signals(self, match_id):
+        key = 'sigs_' + str(match_id)
+        cached = self._get_cache(key)
+        if cached is not None:
+            return cached
+        html = self._get(HOST + '/matches/' + str(match_id), referer=HOST + '/')
+        sigs = self._parse_nuxt_signals(html)
+        self._set_cache(key, sigs)
+        return sigs
+
+    def _match_detail(self, match_id):
+        key = 'det_' + str(match_id)
+        cached = self._get_cache(key)
+        if cached is not None:
+            return cached
+        d = self._get_json(HOST + '/api/v1/matches/' + str(match_id))
+        data = d if isinstance(d, dict) and 'home' in d else {}
+        self._set_cache(key, data)
+        return data
 
     def homeContent(self, filter):
         return {'class': self._get_classes(), 'filters': {}, 'list': self._get_recommend_list()}
+
+    def _get_recommend_list(self):
+        items = self._get_all_items()
+        lv = [m for m in items if self._is_live(m)]
+        up = [m for m in items if not self._is_started(m)]
+        return [self._build_item(m) for m in (lv + up)[:30]]
 
     def categoryContent(self, tid, pg, filter, extend):
         try:
             tid = (extend or {}).get('cateId') or tid or 'all'
             pg = int(pg or 1)
-            json_data = self._get_json(HOST + '/api/v1/schedules/public/local', HOST + '/')
-            list_items = self._parse_api_schedule(json_data, tid)
+            list_items = []
+            for m in self._get_all_items():
+                if not self._filter_tid(m, tid):
+                    continue
+                list_items.append(self._build_item(m))
             return {
                 'page': pg, 'pagecount': 1, 'limit': len(list_items),
                 'total': len(list_items), 'list': list_items
@@ -223,76 +290,62 @@ class Spider(BaseSpider):
         except:
             return {'page': 1, 'pagecount': 1, 'limit': 30, 'total': 0, 'list': []}
 
-    def _get_recommend_list(self):
-        try:
-            json_data = self._get_json(HOST + '/api/v1/schedules/public/local', HOST + '/')
-            days = json_data.get('data', {}).get('days', []) if json_data else []
-            list_items = []
-            recommended = []
-            fallback = []
-            for day in days:
-                for item in (day.get('live') or []):
-                    if not item.get('signals'): continue
-                    if item.get('status') == 1:
-                        recommended.append(item)
-                    else:
-                        fallback.append(item)
-            pool = recommended or fallback
-            for item in pool[:30]:
-                name = f"{self._clean(item.get('teamA',''))} vs {self._clean(item.get('teamB',''))}"
-                pic = item.get('teamAImage') or item.get('teamBImage') or ''
-                list_items.append({
-                    'vod_id': f"live_{item.get('id')}",
-                    'vod_name': name,
-                    'vod_pic': pic,
-                    'vod_remarks': self._clean(item.get('league', '')) or '直播',
-                })
-            return list_items
-        except:
-            return []
-
     def detailContent(self, ids):
         try:
             vid = (ids[0] if isinstance(ids, list) else str(ids or '')).strip()
-            if not vid: return {'list': []}
-            data = self._get_cache(vid)
-            if not data:
-                json_data = self._get_json(HOST + '/api/v1/schedules/public/local', HOST + '/')
-                self._parse_api_schedule(json_data, 'all')
-                data = self._get_cache(vid)
-            if not data: return {'list': []}
-            signals = data.get('signals') or []
-            if not signals:
+            if not vid.startswith('live_'):
+                return {'list': []}
+            mid = vid[5:]
+            m = None
+            for mm in self._get_all_items():
+                if str(mm['id']) == str(mid):
+                    m = mm
+                    break
+            name = '比赛'
+            if m:
+                name = self._match_name(m)
+            else:
+                det = self._match_detail(mid)
+                if det:
+                    h, a = (det.get('home') or {}).get('name', ''), (det.get('away') or {}).get('name', '')
+                    hs, as_ = det.get('homeScore'), det.get('awayScore')
+                    if h and a:
+                        score = f' {hs}:{as_} ' if hs is not None and as_ is not None else ' VS '
+                        name = f'{h}{score}{a}'
+            sigs = self._match_signals(mid)
+            if not sigs:
                 return {'list': [{
-                    'vod_id': vid, 'vod_name': data.get('name', '比赛'),
+                    'vod_id': vid, 'vod_name': name,
                     'vod_pic': f'{HOST}/logo.png', 'vod_remarks': '暂无信号',
-                    'vod_play_from': '豆包直播', 'vod_play_url': f'暂无${HOST}/',
-                    'vod_content': '暂无可用信号'
+                    'vod_play_from': '西西直播', 'vod_play_url': '暂无${' + HOST + '/}',
+                    'vod_content': '暂无可用信号(未开赛或无线路)'
                 }]}
-            play_urls = '#'.join(f'{s["name"]}${s["url"]}' for s in signals)
+            play_urls = '#'.join(f'{n or ("线路" + str(i + 1))}${u}' for i, (n, u) in enumerate(sigs))
             return {'list': [{
-                'vod_id': vid, 'vod_name': data.get('name', '比赛'),
+                'vod_id': vid, 'vod_name': name,
                 'vod_pic': f'{HOST}/logo.png',
-                'vod_remarks': f'{len(signals)}个信号',
-                'vod_play_from': '豆包直播', 'vod_play_url': play_urls,
-                'vod_content': data.get('name', '')
+                'vod_remarks': f'{len(sigs)}个信号',
+                'vod_play_from': '西西直播', 'vod_play_url': play_urls,
+                'vod_content': name
             }]}
         except:
             return {'list': []}
 
     def searchContent(self, kw, quick, pg):
-        return {'page': 1, 'pagecount': 1, 'limit': 30, 'total': 0, 'list': []}
+        kw = str(kw or '').strip()
+        list_items = []
+        if kw:
+            for m in self._get_all_items():
+                hay = f"{m.get('home', '')}{m.get('away', '')}{m.get('league', '')}"
+                if kw in hay:
+                    list_items.append(self._build_item(m))
+        return {'page': 1, 'pagecount': 1, 'limit': len(list_items), 'total': len(list_items), 'list': list_items}
 
     def playerContent(self, flag, id, vipFlags):
         try:
             url = str(id or '')
             if re.search(r'\.(m3u8|flv|mp4)(\?|$)', url, re.I):
                 return {'parse': 0, 'url': url, 'header': {
-                    'User-Agent': self.ua, 'Referer': HOST + '/', 'Origin': HOST
-                }}
-            m3u8 = self._resolve_m3u8(url)
-            if m3u8 and m3u8 != url and re.search(r'\.(m3u8|flv|mp4)(\?|$)', m3u8, re.I):
-                return {'parse': 0, 'url': m3u8, 'header': {
                     'User-Agent': self.ua, 'Referer': HOST + '/', 'Origin': HOST
                 }}
             return {'parse': 0, 'url': '', 'header': {'User-Agent': self.ua, 'Referer': HOST + '/'}}
