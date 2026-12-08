@@ -374,7 +374,7 @@
             "key": "yunzhenxiang",
             "name": "TVB云播py[影]",
             "type": 3,
-            "api": "./yunzhenxiang.py",
+            "api": "./TVB.py",
             "searchable": 1,
             "quickSearch": 1,
             "filterable": 1,
