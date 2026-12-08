@@ -372,7 +372,7 @@
         },
         {
             "key": "yunzhenxiang",
-            "name": "云帧享py[影]",
+            "name": "TVB云播py[影]",
             "type": 3,
             "api": "./yunzhenxiang.py",
             "searchable": 1,
