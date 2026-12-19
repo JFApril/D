@@ -361,10 +361,10 @@
             "playerType": 2
         },
         {
-            "key": "yingtan",
-            "name": "影探py[影]",
+            "key": "jinpai",
+            "name": "金牌py[影]",
             "type": 3,
-            "api": "./yingtan.py",
+            "api": "./jinpai.py",
             "searchable": 1,
             "quickSearch": 1,
             "filterable": 1,
