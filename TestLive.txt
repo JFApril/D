@@ -577,6 +577,7 @@ wwwe,http://iptv.4666888.xyz/iptv2A.php?id=5
 💜港澳台胞,#genre#
 三立新闻,https://d2jc41c1shgcol.cloudfront.net/live/iNEWS/playlist.m3u8
 
+中天新闻,http://128.14.206.166/pull-f5.flive.douyincdn.com/live/ztxw.flv
 中天新闻,http://128.14.206.166/pull-f5-mptcp.flive.douyincdn.com/live/ztxw.flv
 中天新闻,http://220.135.64.124:5050/of-4gtv-4gtv009/index.m3u8?proxy=true
 中天新闻,http://nmk.ioapk.com:5050/of-4gtv-4gtv009/index.m3u8
